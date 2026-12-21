@@ -24,6 +24,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -60,19 +61,26 @@ public class MyceliumReclaimer extends Module {
 
     private enum Stage { SHOVEL, HOE }
 
-    private record Tile(int x0, int y0, int z0, int x1, int y1, int z1) {
+    /**
+     * bx1/bz1 = far edge of the selection box this grid belongs to.
+     * A grid owns its west (x0) and north (z0) border always, and its east/south border only when that
+     * side is the edge of the selection. The east/south wall between two grids is the next grid's west/north
+     * border, so walls between grids are exactly one block wide.
+     */
+    private record Tile(int x0, int y0, int z0, int x1, int y1, int z1, int bx1, int bz1) {
         int width() { return x1 - x0 + 1; }
         int depth() { return z1 - z0 + 1; }
         boolean onBorder(BlockPos p) {
-            return p.getX() == x0 || p.getX() == x1 || p.getZ() == z0 || p.getZ() == z1;
+            return p.getX() == x0 || p.getZ() == z0
+                || (p.getX() == x1 && x1 == bx1) || (p.getZ() == z1 && z1 == bz1);
         }
     }
 
-    private record Saved(String key, String mode, int grid, String boxes, int tile, boolean inTile, int converted, int skipped) {}
+    private record Saved(String key, String mode, int grid, String boxes, int tile, boolean inTile, int converted, int skipped, int seeded) {}
 
     private static final Logger LOG = LoggerFactory.getLogger("mycelium-reclaimer");
     private static final int MAX_PASSES = 3;
-    private static final int SAVE_VERSION = 4;
+    private static final int SAVE_VERSION = 5;
 
     private final SettingGroup sg = settings.getDefaultGroup();
 
@@ -124,6 +132,12 @@ public class MyceliumReclaimer extends Module {
         .defaultValue(true)
         .build());
 
+    private final Setting<Boolean> seedGrass = sg.add(new BoolSetting.Builder()
+        .name("seed-grass")
+        .description("When a grid is finished and has no grass block, break a dirt/farmland block in it and place a grass block from your inventory so grass can spread.")
+        .defaultValue(true)
+        .build());
+
     private final Setting<Integer> swapDurability = sg.add(new IntSetting.Builder()
         .name("swap-durability")
         .description("When the held shovel/hoe has this many uses left or fewer, swap to the healthiest one in your inventory. If none is better, the last few uses are squeezed out.")
@@ -159,10 +173,15 @@ public class MyceliumReclaimer extends Module {
     private int cooldown;
     private int saveTimer;
     private boolean usedBaritone;
+    private boolean seeding;
+    private BlockPos seedSpot;
+    private int seedTicks;
+    private Stage lastStage;
 
     // totals
     private int converted;
     private int skipped;
+    private int seeded;
 
     public MyceliumReclaimer() {
         super(Categories.World, "mycelium-reclaimer",
@@ -210,6 +229,7 @@ public class MyceliumReclaimer extends Module {
             resumeTile = saved.inTile();
             converted = saved.converted();
             skipped = saved.skipped();
+            seeded = saved.seeded();
             info("Resuming saved job: %d of %d grids already done%s.", tileIndex, tiles.size(),
                 resumeTile ? ", continuing the unfinished one" : "");
         }
@@ -264,6 +284,10 @@ public class MyceliumReclaimer extends Module {
         usedBaritone = false;
         converted = 0;
         skipped = 0;
+        seeded = 0;
+        seeding = false;
+        seedSpot = null;
+        lastStage = null;
     }
 
     // ------------------------------------------------------------------ grids
@@ -280,7 +304,7 @@ public class MyceliumReclaimer extends Module {
                 List<int[]> zs = new ArrayList<>();
                 for (int z = minZ; z <= maxZ; z += g) zs.add(new int[]{z, Math.min(z + g - 1, maxZ)});
                 if (col % 2 == 1) Collections.reverse(zs); // snake order = less walking
-                for (int[] z : zs) tiles.add(new Tile(x, minY, z[0], x1, maxY, z[1]));
+                for (int[] z : zs) tiles.add(new Tile(x, minY, z[0], x1, maxY, z[1], maxX, maxZ));
             }
         }
     }
@@ -295,6 +319,9 @@ public class MyceliumReclaimer extends Module {
         pass = 0;
         pathRequests = 0;
         tileStarted = true;
+        seeding = false;
+        seedSpot = null;
+        lastStage = null;
 
         int found = scanTile(t, resumeTile);
         resumeTile = false;
@@ -342,7 +369,7 @@ public class MyceliumReclaimer extends Module {
     }
 
     private void finish() {
-        info("Done. %d converted, %d skipped.", converted, skipped);
+        info("Done. %d converted, %d grass blocks planted, %d skipped.", converted, seeded, skipped);
         finished = true;
         deleteProgress();
         toggle();
@@ -372,6 +399,11 @@ public class MyceliumReclaimer extends Module {
             return;
         }
 
+        if (seeding) {
+            handleSeed();
+            return;
+        }
+
         Tile tile = tiles.get(tileIndex);
         prune(tile);
 
@@ -386,7 +418,9 @@ public class MyceliumReclaimer extends Module {
         List<BlockPos> list = stage == Stage.SHOVEL ? shovelList : hoeList;
         TagKey<Item> tag = stage == Stage.SHOVEL ? ItemTags.SHOVELS : ItemTags.HOES;
 
-        int eq = equip(tag);
+        boolean forceBest = stage != lastStage;
+        lastStage = stage;
+        int eq = equip(tag, forceBest);
         if (eq == 0) {
             error("Ran out of a usable %s.", stage == Stage.SHOVEL ? "shovel" : "hoe");
             toggle();
@@ -450,16 +484,160 @@ public class MyceliumReclaimer extends Module {
         }
     }
 
+    /**
+     * Called when both work lists are empty. Verifies the grid: everything that was skipped is retried and the
+     * grid is scanned again (including inner path blocks) until no mycelium / inner path block is left.
+     */
     private void endOfPass(Tile tile) {
         if (pass < MAX_PASSES) {
             pass++;
-            int found = scanTile(tile, false);
+            skipped -= skippedPositions.size(); // they get re-evaluated and re-counted if they fail again
+            skippedPositions.clear();
+            attempts.clear();
+            int found = scanTile(tile, true);
             if (found > 0) {
-                info("Re-scan found %d leftover %s in this grid (pass %d).", found,
-                    mode.get() == Mode.RECLAIMER ? "mycelium blocks" : "path blocks", pass);
+                info("Check %d/%d: %d %s left in this grid, retrying.", pass, MAX_PASSES, found,
+                    mode.get() == Mode.RECLAIMER ? "mycelium/path blocks" : "path blocks");
                 return;
             }
+        } else if (!skippedPositions.isEmpty()) {
+            warning("Grid %d/%d: %d blocks could not be converted (first at %s).", tileIndex + 1, tiles.size(),
+                skippedPositions.size(), skippedPositions.iterator().next().toShortString());
         }
+        afterVerified(tile);
+    }
+
+    // ------------------------------------------------------------------ grass seeding
+
+    private void afterVerified(Tile tile) {
+        if (!seedGrass.get() || tileHasGrass(tile)) {
+            completeTile();
+            return;
+        }
+        if (findInv(Items.GRASS_BLOCK) == -1) {
+            warning("Grid has no grass block and there is none in your inventory (needs silk touch to get one).");
+            completeTile();
+            return;
+        }
+        BlockPos spot = findSeedSpot(tile);
+        if (spot == null) {
+            warning("Grid has no grass block and no dirt/farmland spot to plant one.");
+            completeTile();
+            return;
+        }
+        seeding = true;
+        seedSpot = spot;
+        seedTicks = 0;
+        pathRequests = 0;
+        target = spot;
+    }
+
+    private boolean tileHasGrass(Tile t) {
+        BlockPos.MutableBlockPos cur = new BlockPos.MutableBlockPos();
+        for (int x = t.x0(); x <= t.x1(); x++)
+            for (int z = t.z0(); z <= t.z1(); z++)
+                for (int y = t.y0(); y <= t.y1(); y++) {
+                    cur.set(x, y, z);
+                    if (mc.level.getBlockState(cur).is(Blocks.GRASS_BLOCK)) return true;
+                }
+        return false;
+    }
+
+    private BlockPos findSeedSpot(Tile t) {
+        Vec3 p = mc.player.position();
+        BlockPos best = null;
+        double bestD = Double.MAX_VALUE;
+        BlockPos.MutableBlockPos cur = new BlockPos.MutableBlockPos();
+        for (int x = t.x0(); x <= t.x1(); x++)
+            for (int z = t.z0(); z <= t.z1(); z++)
+                for (int y = t.y0(); y <= t.y1(); y++) {
+                    cur.set(x, y, z);
+                    BlockState s = mc.level.getBlockState(cur);
+                    if (!s.is(Blocks.DIRT) && !s.is(Blocks.FARMLAND)) continue;
+                    if (!mc.level.getBlockState(cur.above()).isAir()) continue;
+                    if (mc.level.getBlockState(cur.below()).isAir()) continue;
+                    double d = cur.distToCenterSqr(p.x, p.y, p.z);
+                    if (d < bestD) {
+                        bestD = d;
+                        best = cur.immutable();
+                    }
+                }
+        return best;
+    }
+
+    private void handleSeed() {
+        if (seedSpot == null) {
+            finishSeed();
+            return;
+        }
+
+        // 1. grass block in hand (taken from anywhere in the inventory)
+        if (!mc.player.getMainHandItem().is(Items.GRASS_BLOCK)) {
+            int slot = findInv(Items.GRASS_BLOCK);
+            if (slot == -1) {
+                warning("Grass block left your inventory. Put one in your inventory to seed grass.");
+                finishSeed();
+                return;
+            }
+            moveToHand(slot);
+            cooldown = 2;
+            return;
+        }
+
+        // 2. get in reach
+        Vec3 eye = mc.player.getEyePosition();
+        if (eye.distanceTo(faceOf(seedSpot)) > reach.get()) {
+            if (!BaritoneBridge.isBusy()) {
+                if (pathRequests >= 3) {
+                    warning("Baritone could not get in reach of the grass spot.");
+                    finishSeed();
+                    return;
+                }
+                pathRequests++;
+                usedBaritone = true;
+                BaritoneBridge.goNear(seedSpot, 2);
+                cooldown = 5;
+            }
+            return;
+        }
+        if (BaritoneBridge.isBusy()) BaritoneBridge.cancel();
+
+        if (++seedTicks > 200) {
+            warning("Could not plant a grass block at %s.", seedSpot.toShortString());
+            finishSeed();
+            return;
+        }
+
+        BlockState s = mc.level.getBlockState(seedSpot);
+        if (s.is(Blocks.GRASS_BLOCK)) {
+            seeded++;
+            info("Planted a grass block at %s.", seedSpot.toShortString());
+            finishSeed();
+        } else if (s.isAir()) {
+            // 3. place the grass block into the hole, against the block below
+            BlockPos below = seedSpot.below();
+            BlockHitResult hit = new BlockHitResult(new Vec3(below.getX() + 0.5, below.getY() + 1.0, below.getZ() + 0.5), Direction.UP, below, false);
+            mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
+            mc.player.swing(InteractionHand.MAIN_HAND);
+            cooldown = Math.max(2, actionDelay.get());
+        } else if (s.is(Blocks.DIRT) || s.is(Blocks.FARMLAND)) {
+            // 2b. break the dirt/farmland block first
+            if (!mc.level.getBlockState(seedSpot.above()).isAir()) {
+                warning("Space above the grass spot is not empty.");
+                finishSeed();
+                return;
+            }
+            mc.gameMode.continueDestroyBlock(seedSpot, Direction.UP);
+            mc.player.swing(InteractionHand.MAIN_HAND);
+        } else {
+            warning("Could not plant a grass block at %s: space is not empty.", seedSpot.toShortString());
+            finishSeed();
+        }
+    }
+
+    private void finishSeed() {
+        seeding = false;
+        seedSpot = null;
         completeTile();
     }
 
@@ -543,10 +721,20 @@ public class MyceliumReclaimer extends Module {
     }
 
     /** 0 = nothing usable, 1 = ready in hand, 2 = swapped just now. */
-    private int equip(TagKey<Item> tag) {
+    private int equip(TagKey<Item> tag, boolean forceBest) {
         int th = swapDurability.get();
         ItemStack held = mc.player.getMainHandItem();
         boolean heldOk = held.is(tag);
+
+        // At the start of each stage, take the healthiest tool of this type from the whole inventory.
+        if (forceBest) {
+            int top = bestSlot(tag, th);
+            if (top != -1 && (!heldOk || usesLeft(mc.player.getInventory().getItem(top)) > usesLeft(held))) {
+                moveToHand(top);
+                return 2;
+            }
+        }
+
         if (heldOk && usesLeft(held) > th) return 1;
 
         int slot = bestSlot(tag, th);
@@ -556,12 +744,22 @@ public class MyceliumReclaimer extends Module {
             if (slot == -1) return 0;
         }
 
+        moveToHand(slot);
+        return 2;
+    }
+
+    private void moveToHand(int slot) {
         if (slot < 9) {
             InvUtils.swap(slot, false);
         } else {
             InvUtils.move().from(slot).toHotbar(mc.player.getInventory().getSelectedSlot());
         }
-        return 2;
+    }
+
+    private int findInv(Item item) {
+        Inventory inv = mc.player.getInventory();
+        for (int i = 0; i < 36; i++) if (inv.getItem(i).is(item)) return i;
+        return -1;
     }
 
     // ------------------------------------------------------------------ progress file
@@ -601,6 +799,7 @@ public class MyceliumReclaimer extends Module {
             lines.add("inTile=" + tileStarted);
             lines.add("converted=" + converted);
             lines.add("skipped=" + skipped);
+            lines.add("seeded=" + seeded);
             Files.write(f, lines);
         } catch (Exception e) {
             LOG.warn("Could not save progress", e);
@@ -619,7 +818,7 @@ public class MyceliumReclaimer extends Module {
             if (!String.valueOf(SAVE_VERSION).equals(m.get("version"))) return null;
             return new Saved(m.get("key"), m.get("mode"), Integer.parseInt(m.get("grid")), m.get("boxes"),
                 Integer.parseInt(m.get("tile")), Boolean.parseBoolean(m.get("inTile")),
-                Integer.parseInt(m.get("converted")), Integer.parseInt(m.get("skipped")));
+                Integer.parseInt(m.get("converted")), Integer.parseInt(m.get("skipped")), Integer.parseInt(m.get("seeded")));
         } catch (Exception e) {
             LOG.warn("Ignoring unreadable progress file", e);
             return null;
