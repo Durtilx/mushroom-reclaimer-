@@ -1,5 +1,0 @@
-1. Install JDK 25 and Gradle 9.4.1+.
-2. Put the Baritone jar for 26.1 in libs/ (from meteorclient.com).
-3. In this folder run:  gradle build
-4. Jar: build/libs/mycelium-reclaimer-1.0.0.jar  (NOT the -sources jar)
-5. Put it in .minecraft/mods with Meteor 26.1.x, Baritone and Fabric Loader.
