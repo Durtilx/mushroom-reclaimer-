@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "mycelium-reclaimer",
+  "version": "${version}",
+  "name": "Mycelium Reclaimer",
+  "description": "Meteor addon: converts every mycelium block in a Baritone selection to dirt path with a shovel, then hoes it. Baritone does the walking.",
+  "authors": ["you"],
+  "environment": "client",
+  "entrypoints": {
+    "meteor": ["com.example.myceliumaddon.MyceliumAddon"]
+  },
+  "custom": {
+    "meteor-client:color": "150,90,200"
+  },
+  "depends": {
+    "java": ">=25",
+    "minecraft": "${mc_version}",
+    "meteor-client": "*"
+  }
+}
